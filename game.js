@@ -1,111 +1,230 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
-const sprite = new Image();
-sprite.src = 'assets/train.png';
-const W = 1000, H = 562.5, start = 246, fork = 365;
-let phase = 'menu', up = false, blend = 0, distance = start, started = 0;
-let enabled = true, audio, lastBeat = 0, previous = performance.now();
-const smoke = [];
-// Both vehicles sample the same path by distance, including through each bend.
-function makeRoute(endY) {
-  const points = [];
-  let length = 0;
-  for (let x = 0; x <= 981; x++) {
-    const t = Math.max(0, Math.min(1, (x-fork)/365));
-    const y = 263 + (endY-263)*t*t*(3-2*t);
-    const slope = (endY-263)*6*t*(1-t)/365;
-    if (x) length += Math.hypot(1, y-points[x-1].y);
-    points.push({x,y,a:Math.atan(slope),d:length});
+const W=1000,H=562.5, clamp=(x,min,max)=>Math.max(min,Math.min(max,x));
+function imageAsset(file){const img=new Image();img.src='assets/'+file;return img;}
+const meadow=imageAsset('meadow.jpg'), scenery=imageAsset('scenery.png'), sprite=imageAsset('train.png');
+const names={red:'Красный',blue:'Синий',yellow:'Жёлтый',green:'Зелёный'};
+const colors={red:'#ad322e',blue:'#245c94',yellow:'#a47212',green:'#477745'};
+const hues={red:0,blue:208,yellow:45,green:100};
+const whistle=new Audio('assets/whistle.mp3'), wheels=new Audio('assets/rolling.mp3');
+whistle.volume=.44;wheels.volume=.42;wheels.loop=true;
+let enabled=true, round=0, phase='menu', level, edges, switches,trains, automatic=false, previous=0, view={z:1,x:0,y:0};
+let smoke=[], delayed=null, noticeUntil=0, finishTime=0;
+function play(sound,restart=false){if(!enabled)return;if(restart)sound.currentTime=0;sound.play().catch(()=>{});}
+function silence(){for(const s of [whistle,wheels]){s.pause();s.currentTime=0;}}
+function notice(text){$('notice').textContent=text;$('notice').hidden=!text;noticeUntil=performance.now()+2700;}
+function edgePoints(from,to){
+  const [x,y]=level.nodes[from],[endX,endY]=level.nodes[to],points=[];
+  let d=0;
+  for(let i=0;i<=endX-x;i++){
+    const t=i/(endX-x),py=y+(endY-y)*t*t*(3-2*t);
+    if(i)d+=Math.hypot(1,py-points[i-1].y);
+    points.push({x:x+i,y:py,a:Math.atan((endY-y)*6*t*(1-t)/(endX-x)),d});
   }
   return points;
 }
-const routes = [makeRoute(449),makeRoute(184)];
-function at(route,d) {
-  let lo=0, hi=route.length-1;
-  while(lo<hi){const m=(lo+hi)>>1;if(route[m].d<d)lo=m+1;else hi=m;}
-  const p=route[lo], q=route[Math.max(0,lo-1)];
-  const t=Math.max(0,Math.min(1,(d-q.d)/(p.d-q.d||1)));
+function at(points,d){
+  let lo=0,hi=points.length-1;
+  while(lo<hi){const mid=(lo+hi)>>1;if(points[mid].d<d)lo=mid+1;else hi=mid;}
+  const p=points[lo],q=points[Math.max(0,lo-1)],t=clamp((d-q.d)/(p.d-q.d||1),0,1);
   return {x:q.x+(p.x-q.x)*t,y:q.y+(p.y-q.y)*t,a:q.a+(p.a-q.a)*t};
 }
-function stroke(context,pts,offset,color,width) {
-  context.beginPath();
-  pts.forEach((p,i)=>{const x=p.x-Math.sin(p.a)*offset,y=p.y+Math.cos(p.a)*offset;
-    if(i)context.lineTo(x,y);else context.moveTo(x,y);});
-  context.strokeStyle=color;context.lineWidth=width;context.stroke();
-}
-const bed=document.createElement('canvas');bed.width=1600;bed.height=900;
-const ground=bed.getContext('2d');ground.scale(1.6,1.6);
-const tracks=[routes[0],routes[1].slice(fork)];
-for(const track of tracks)stroke(ground,track,0,'#88785b',17);
-for(const track of tracks){
-  for(let d=track[0].d;d<track.at(-1).d;d+=8){
-    const p=at(track,d);ground.save();ground.translate(p.x,p.y);ground.rotate(p.a);
-    ground.fillStyle='#51412e';ground.fillRect(-2,-7.7,4.5,15.4);
-    ground.fillStyle='#b38a5f';ground.fillRect(-2,-7.7,1.4,15.4);ground.restore();
+function plan(train){
+  let node=train.start,len=0,reason='',points=[],stops={};
+  while(level.nodes[node].length>2){
+    const next=level.nodes[node][2+(switches[node]?.value||0)],edge=edges[node+'-'+next];
+    stops[node]=len;
+    for(let i=points.length?1:0;i<edge.length;i++)points.push({...edge[i],d:len+edge[i].d});
+    len+=edge.at(-1).d;node=next;
+    if(node===level.tunnel&&train.color==='blue'){reason='Грузовой поезд слишком высок для тоннеля.';break;}
   }
+  if(node===level.repair)reason='Мост закрыт на ремонт!';
+  if(node===level.dead)reason='Впереди тупик!';
+  if(!reason&&node!==train.dest)reason='Это не та станция!';
+  const margin=node===level.tunnel?83:reason&&level.stations[node]?193:reason?77:47;
+  return {points,stops,end:len-margin,reason,node};
 }
-for(const track of tracks)for(const o of [-5,5]){
-  stroke(ground,track,o,'#4c463f',2.6);stroke(ground,track,o-.5,'#e2dcce',1.15);
+function switchLocked(id){
+  return phase!=='ready'||trains.some(t=>t.state==='moving'&&id in t.route.stops&&t.d<(t.route.stops[id]+t.tail+27));
 }
-function tone(freq,seconds,type='sine',volume=.04){
-  if(!enabled||!audio)return;
-  const osc=audio.createOscillator(),gain=audio.createGain(),now=audio.currentTime;
-  osc.type=type;osc.frequency.value=freq;gain.gain.setValueAtTime(.001,now);
-  gain.gain.exponentialRampToValueAtTime(volume,now+.018);
-  gain.gain.exponentialRampToValueAtTime(.001,now+seconds);
-  osc.connect(gain);gain.connect(audio.destination);osc.start(now);osc.stop(now+seconds);
+function busy(){return trains.some(t=>t.state==='moving');}
+function sync(){
+  $('go').hidden=round>=3;$('go').disabled=phase!=='ready'||automatic||busy();
+  $('reset').disabled=phase==='menu';
+  for(const [id,s] of Object.entries(switches)){
+    s.btn.disabled=switchLocked(id)||(round===1&&automatic);
+    const exits=level.nodes[id].slice(2);
+    s.btn.classList.toggle('up',level.nodes[exits[s.value]][1]<level.nodes[exits[1-s.value]][1]);
+    s.btn.setAttribute('aria-pressed',String(Boolean(s.value)));
+  }
+  for(const t of trains)if(t.btn)t.btn.disabled=phase!=='ready'||t.state!=='parked';
 }
-function unlock(){try{audio ||= new (window.AudioContext||window.webkitAudioContext)();audio.resume().catch(()=>{});}catch{}}
-function notice(msg){$('notice').textContent=msg;$('notice').hidden=!msg;}
-function controls(){
-  $('go').disabled=phase!=='ready';$('lever').disabled=phase!=='ready';
-  $('reset').disabled=phase==='menu';$('hint').disabled=phase!=='ready';
-  $('lever').classList.toggle('up',up);
-  $('lever').setAttribute('aria-label','Перевести стрелку на '+(up?'нижний':'верхний')+' путь');
+function setup(index,menu=false){
+  round=index;level=levels[index];phase=menu?'menu':'ready';automatic=false;delayed=null;finishTime=0;edges={};switches={};smoke=[];view={z:1,x:0,y:0};silence();notice('');
+  $('overlay').hidden=!menu;$('overlay').classList.remove('final');$('switches').replaceChildren();$('departures').replaceChildren();
+  $('name').textContent=level.name;$('progress').textContent=(index+1)+' / 5';$('task').textContent=level.task;
+  canvas.setAttribute('aria-label',level.name+'. '+level.task);
+  for(const [id,[x,y,...exits]] of Object.entries(level.nodes)){
+    for(const next of exits)edges[id+'-'+next]=edgePoints(id,next);
+    if(exits.length!==2)continue;
+    const btn=document.createElement('button');btn.className='lever';btn.innerHTML='<i></i>';
+    btn.setAttribute('aria-label','Перевести стрелку '+(Object.keys(switches).length+1));
+    const s=switches[id]={value:0,blend:0,btn,x,y};
+    btn.onclick=()=>{if(btn.disabled)return;s.value=1-s.value;notice('');sync();};
+    $('switches').append(btn);
+  }
+  trains=level.trains.map(([color,start,dest])=>{
+    const t={color,start,dest,state:'parked',d:round===0?198:143,tail:round===0?126:63,lastPuff:0};
+    t.route=plan(t);
+    if(index>=3){const btn=document.createElement('button');btn.className='dispatch';btn.textContent=names[color]+' ▶';btn.style.backgroundColor=colors[color];btn.style.backgroundImage='none';btn.onclick=()=>dispatch(t);t.btn=btn;$('departures').append(btn);}
+    return t;
+  });
+  bake();sync();
 }
-function reset(){phase='ready';distance=start;up=false;blend=0;smoke.length=0;
-  $('overlay').hidden=true;notice('');controls();}
-$('lever').onclick=()=>{if(phase!=='ready')return;up=!up;notice('');tone(220,.07);controls();};
-$('go').onclick=()=>{if(phase!=='ready')return;unlock();phase='moving';started=performance.now();lastBeat=started;notice('');tone(540,.28);controls();};
-$('hint').onclick=()=>notice('Найди красную крышу. Проследи рельсы до развилки и нажми на рычаг.');
-$('reset').onclick=reset;
-$('action').onclick=()=>{unlock();reset();};
-$('sound').onclick=()=>{enabled=!enabled;unlock();$('sound').textContent=enabled?'Звук вкл.':'Звук выкл.';$('sound').setAttribute('aria-pressed',String(enabled));$('sound').setAttribute('aria-label',enabled?'Выключить звук':'Включить звук');};
-function finish(){
-  phase=up?'success':'retry';controls();
-  $('tag').className=up?'win':'';$('tag').textContent=up?'★ ★ ★':'Первый рейс';
-  $('title').textContent=up?'Отлично!':'Это не та станция!';
-  $('copy').textContent=up?'Красный поезд у красной платформы. Первый рейс завершён!':'Попробуй ещё раз. К какой платформе ведёт другая ветка?';
-  $('action').textContent=up?'Сыграть ещё раз':'Попробовать снова';
-  $('overlay').hidden=false;if(up){tone(620,.45);tone(930,.42,'sine',.018);}
+function result(message=''){
+  phase=message?'retry':'success';finishTime=performance.now();automatic=false;delayed=null;wheels.pause();
+  const final=round===4&&!message;
+  $('overlay').classList.toggle('final',final);$('tag').className=message?'':'win';$('tag').textContent=message?level.name:'★ ★ ★';
+  $('title').textContent=message||(final?'Поздравляем! Ты настоящий железнодорожный диспетчер!':'Отлично!');
+  $('copy').textContent=message?'Попробуй спланировать рейс ещё раз.':final?'Все три поезда у своих платформ.':'Все поезда прибыли на свои станции.';
+  $('action').textContent=message?'Попробовать снова':final?'Играть снова':'Дальше';
+  $('overlay').hidden=false;if(!message)play(whistle,true);sync();
 }
-function vehicle(p,engine){
-  if(!sprite.complete||!sprite.naturalWidth)return;
-  ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.a);
-  if(engine)ctx.drawImage(sprite,57,37,513,258,-33,-26,66,33);
-  else ctx.drawImage(sprite,18,333,590,265,-31,-22,62,28);
+function dispatch(t){
+  if(phase!=='ready'||t.state!=='parked')return;
+  const active=trains.filter(other=>other.state==='moving');
+  if(active.length){
+    const occupied=round!==3||active.some(o=>!('t' in o.route.stops)||o.d<o.route.stops.t+o.tail+30);
+    if(occupied){notice('Путь занят! Подожди, пока первый поезд проедет.');return;}
+  }
+  if(round===4&&t.color==='yellow'&&trains.some(o=>o!==t&&o.state!=='arrived')){result('Жёлтый поезд должен прибыть последним!');return;}
+  t.route=plan(t);t.begin=t.d;t.started=performance.now();t.duration=(t.route.end-t.d)*6+1500;t.state='moving';
+  notice('');play(whistle,true);play(wheels);sync();
+}
+function arrive(t,now){
+  t.state='arrived';
+  if(t.route.reason){result(t.route.reason);return;}
+  if(trains.every(o=>o.state==='arrived')){result();return;}
+  if(!busy())wheels.pause();
+  if(round===1)delayed=now+800;sync();
+}
+$('action').onclick=()=>setup(phase==='success'?(round+1)%5:round);
+$('reset').onclick=()=>setup(round);
+$('go').onclick=()=>{if($('go').disabled)return;automatic=round===1;dispatch(trains[0]);};
+$('sound').onclick=()=>{enabled=!enabled;if(!enabled)silence();else if(busy())play(wheels);$('sound').textContent=enabled?'Звук вкл.':'Звук выкл.';$('sound').setAttribute('aria-pressed',String(enabled));};
+const bed=document.createElement('canvas');bed.width=1600;bed.height=900;
+const ground=bed.getContext('2d');
+function rail(g,points,offset,color,width){
+  g.beginPath();points.forEach((p,i)=>{const x=p.x-Math.sin(p.a)*offset,y=p.y+Math.cos(p.a)*offset;if(i)g.lineTo(x,y);else g.moveTo(x,y);});
+  g.strokeStyle=color;g.lineWidth=width;g.stroke();
+}
+function object(g,part,x,y,w,h,hue=0){
+  if(!scenery.naturalWidth)return;
+  g.save();if(hue)g.filter='hue-rotate('+hue+'deg)';g.drawImage(scenery,(part%2)*310,Math.floor(part/2)*310,310,310,x,y,w,h);g.restore();
+}
+function bake(){
+  ground.setTransform(1.6,0,0,1.6,0,0);ground.fillStyle='#99ac54';ground.fillRect(0,0,W,H);
+  if(meadow.naturalWidth)ground.drawImage(meadow,0,0,W,H);
+  for(const id of [level.bridge,level.repair].filter(Boolean)){const [x,y]=level.nodes[id];object(ground,1,x-55,y-56,110,106);}
+  for(const track of Object.values(edges))rail(ground,track,0,'#988668',16);
+  for(const track of Object.values(edges)){
+    for(let d=0;d<track.at(-1).d;d+=7.8){
+      const p=at(track,d);ground.save();ground.translate(p.x,p.y);ground.rotate(p.a);
+      ground.fillStyle='#59412d';ground.fillRect(-2,-7.6,4,15.2);ground.fillStyle='#b89369';ground.fillRect(-2,-7.6,1.4,15.2);ground.restore();
+    }
+  }
+  for(const track of Object.values(edges))for(const off of [-5,5]){rail(ground,track,off,'#514c42',2.7);rail(ground,track,off-.45,'#e5e0d2',1.2);}
+  for(const [id,color] of Object.entries(level.stations)){
+    const [x,y]=level.nodes[id];object(ground,0,x-162,y-111,159,120,hues[color]);
+    ground.fillStyle=colors[color];ground.fillRect(x-87,y-42,18,12);ground.strokeStyle='#f7e8bf';ground.strokeRect(x-87,y-42,18,12);
+  }
+  if(level.repair){const [x,y]=level.nodes[level.repair];object(ground,3,x-23,y-66,77,77);}
+  if(level.dead){const [x,y]=level.nodes[level.dead];ground.fillStyle='#985530';ground.fillRect(x-5,y-11,5,21);ground.fillStyle='#ffe7af';ground.fillRect(x-6,y-4,7,6);}
+}
+meadow.onload=()=>{if(level)bake();};scenery.onload=()=>{if(level)bake();};
+function signal(x,y,red){
+  ctx.fillStyle='#494b41';ctx.fillRect(x-1.6,y,3.2,13);ctx.fillStyle='#282d28';ctx.beginPath();ctx.arc(x,y,5,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle=red?'#ff6960':'#a9fa70';ctx.beginPath();ctx.arc(x,y,3,0,Math.PI*2);ctx.fill();
+}
+function vehicle(t,p,engine){
+  if(!sprite.naturalWidth)return;
+  ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.a);ctx.filter='hue-rotate('+hues[t.color]+'deg)';
+  if(engine){
+    ctx.drawImage(sprite,57,37,513,258,-32,-26,64,33);
+    if(t.state==='moving'){
+      ctx.strokeStyle='#cdab7c';ctx.lineWidth=1.3;ctx.beginPath();
+      const angle=t.d/3.6;ctx.moveTo(-14+2*Math.cos(angle),2+2*Math.sin(angle));ctx.lineTo(12+2*Math.cos(angle),2+2*Math.sin(angle));ctx.stroke();
+    }
+  }else{
+    ctx.drawImage(sprite,18,333,590,265,-31,-22,62,28);
+    if(t.color==='blue'){ctx.fillStyle='#5a5144';ctx.fillRect(-25,-18,50,12);for(let i=0;i<5;i++){ctx.fillStyle=i%2?'#776543':'#8c7958';ctx.fillRect(-24+i*10,-17,8,10);}}
+    if(t.color==='yellow'&&round===4){ctx.filter='none';ctx.fillStyle='#fff0bc';ctx.fillRect(-7,-13,14,9);ctx.strokeStyle='#765632';ctx.beginPath();ctx.moveTo(-7,-13);ctx.lineTo(0,-8);ctx.lineTo(7,-13);ctx.stroke();}
+  }
   ctx.restore();
 }
-function frame(now){
-  const dt=Math.min(60,now-previous);previous=now;
-  const route=routes[Number(up)], target=route[up?924:695].d;
-  if(phase==='moving'){
-    const t=Math.min(1,(now-started)/6200);
-    distance=start+(target-start)*t*t*(3-2*t);
-    if(now-lastBeat>240){lastBeat=now;const p=at(route,distance+20);
-      smoke.push({x:p.x,y:p.y-22,age:0});tone(85,.05,'triangle',.035);}
-    if(t===1)finish();
-  }
-  blend += (Number(up)-blend)*(1-Math.exp(-dt/68));
-  ctx.setTransform(1.6,0,0,1.6,0,0);ctx.clearRect(0,0,W,H);ctx.drawImage(bed,0,0,W,H);
-  const blades=routes[0].slice(fork,fork+54).map((p,i)=>{const q=routes[1][fork+i];return {x:p.x,y:p.y+(q.y-p.y)*blend,a:p.a+(q.a-p.a)*blend};});
-  for(const o of [-4,4]){stroke(ctx,blades,o,'#513e2f',3.4);stroke(ctx,blades,o,'#f1d58e',1.7);}
-  ctx.fillStyle='#3b4238';ctx.fillRect(339,266,3,16);ctx.fillStyle='#202920';ctx.beginPath();ctx.arc(340,266,5.7,0,7);ctx.fill();
-  ctx.fillStyle=phase==='ready'||(phase==='moving'&&distance<fork)?'#95f581':'#ff594a';ctx.beginPath();ctx.arc(340,266,3.4,0,7);ctx.fill();
-  vehicle(at(route,distance-128),false);vehicle(at(route,distance-65),false);vehicle(at(route,distance),true);
-  for(let i=smoke.length-1;i>=0;i--){const s=smoke[i];s.age+=dt;if(s.age>880){smoke.splice(i,1);continue;}
-    ctx.fillStyle='rgba(255,249,227,'+(.58*(1-s.age/880))+')';ctx.beginPath();ctx.arc(s.x-s.age*.016,s.y-s.age*.028,3+s.age*.008,0,7);ctx.fill();}
-  requestAnimationFrame(frame);
+function puff(train,now){
+  const p=at(train.route.points,train.d),x=p.x+19*Math.cos(p.a)+22*Math.sin(p.a),y=p.y+19*Math.sin(p.a)-22*Math.cos(p.a);
+  for(let i=0;i<3;i++)smoke.push({x:x+Math.random()*3,y,age:0,life:950+Math.random()*550,wind:12+Math.random()*10,swirl:Math.random()*6,size:4+Math.random()*3});
+  train.lastPuff=now;
 }
-controls();requestAnimationFrame(frame);
+function drawSmoke(dt){
+  smoke=smoke.filter(s=>s.age<s.life);
+  for(const s of smoke){
+    s.age+=dt;const t=Math.min(1,s.age/s.life),x=s.x-s.wind*t+Math.sin(5*t+s.swirl)*5*t,y=s.y-45*t;
+    const radius=s.size+15*t,opacity=.38*Math.pow(1-t,1.3),shade=Math.round(167+80*t);
+    const g=ctx.createRadialGradient(x,y,0,x,y,radius);
+    g.addColorStop(0,'rgba('+shade+','+shade+','+(shade-5)+','+opacity+')');g.addColorStop(.6,'rgba(236,235,223,'+opacity*.6+')');g.addColorStop(1,'rgba(241,240,231,0)');
+    ctx.fillStyle=g;ctx.fillRect(x-radius,y-radius,radius*2,radius*2);
+  }
+}
+function follow(dt){
+  const t=trains.find(t=>t.state==='moving'),moving=phase==='ready'&&t;
+  const zoom=moving?(round>=3?1.24:1.48):1,rate=1-Math.exp(-dt/520);
+  view.z+=(zoom-view.z)*rate;
+  const p=moving?at(t.route.points,t.d):{x:500,y:H/2};
+  view.x+=(clamp(p.x-W*.45/view.z,0,W-W/view.z)-view.x)*rate;
+  view.y+=(clamp(p.y-H*.52/view.z,0,H-H/view.z)-view.y)*rate;
+  view.x=clamp(view.x,0,W-W/view.z);view.y=clamp(view.y,0,H-H/view.z);
+}
+function place(btn,x,y,keepVisible=false){
+  let px=(x-view.x)*view.z/W*100,py=(y-view.y)*view.z/H*100;
+  if(keepVisible){px=clamp(px,11,89);py=clamp(py,7,93);}
+  btn.style.left=px+'%';btn.style.top=py+'%';
+}
+function frame(now){
+  const dt=clamp(now-previous,0,70);previous=now;
+  if(phase==='ready'){
+    if(delayed&&now>=delayed){delayed=null;dispatch(trains[1]);}
+    for(const t of trains){
+      if(t.state!=='moving')continue;
+      const u=clamp((now-t.started)/t.duration,0,1);
+      t.d=t.begin+(t.route.end-t.begin)*u*u*(3-2*u);
+      if(now-t.lastPuff>145+120*Math.abs(2*u-1))puff(t,now);
+      if(u===1){arrive(t,now);if(phase!=='ready')break;}
+    }
+  }
+  if(!$('notice').hidden&&now>noticeUntil)notice('');
+  follow(dt);
+  ctx.setTransform(canvas.width/W*view.z,0,0,canvas.height/H*view.z,-view.x*canvas.width/W*view.z,-view.y*canvas.height/H*view.z);
+  ctx.drawImage(bed,0,0,W,H);
+  for(const [id,s] of Object.entries(switches)){
+    s.blend+=(s.value-s.blend)*(1-Math.exp(-dt/80));
+    const [x,y,f,g]=level.nodes[id],a=edges[id+'-'+f],b=edges[id+'-'+g];
+    const pts=a.slice(0,Math.min(46,b.length)).map((p,i)=>({x:p.x,y:p.y+(b[i].y-p.y)*s.blend,a:p.a+(b[i].a-p.a)*s.blend}));
+    for(const off of [-4.3,4.3]){rail(ctx,pts,off,'#5b4834',3.2);rail(ctx,pts,off,'#f3daa1',1.5);}
+    signal(x-15,y-15,switchLocked(id));place(s.btn,x,y+35);
+  }
+  if(level.repair){const [x,y]=level.nodes[level.repair];signal(x-35,y-12,true);}
+  for(const t of trains){
+    if(t.btn){const p=at(t.route.points,143);place(t.btn,p.x,p.y+39,true);}
+    for(let back=t.tail;back>=0;back-=63)vehicle(t,at(t.route.points,t.d-back),back===0);
+  }
+  if(level.tunnel){const [x,y]=level.nodes[level.tunnel];object(ctx,2,x-50,y-63,100,78);}
+  drawSmoke(dt);
+  if(phase==='success'&&round===4){const elapsed=now-finishTime;for(let i=0;i<60;i++){
+    const y=((elapsed*.055+i*73)%H);ctx.fillStyle=['#fdd665','#f18567','#99c9eb'][i%3];ctx.fillRect((i*83+12*Math.sin(y*.04+i))%W,y,4,7);
+  }}
+  if(busy()&&phase==='ready')sync();requestAnimationFrame(frame);
+}
+setup(0,true);requestAnimationFrame(frame);

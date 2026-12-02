@@ -1,10 +1,6 @@
 <!doctype html>
-<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Железнодорожный диспетчер</title>
-<link rel="stylesheet" href="style.css">
-<main>
-<header><b>1 / 5</b><strong>Первый рейс</strong><span>Помоги красному поезду доехать до красной станции!</span><button id="sound" aria-label="Выключить звук" aria-pressed="true">Звук вкл.</button></header>
-<section class="map" aria-label="Железнодорожная карта"><canvas width="1600" height="900" aria-label="Поезд слева. Верхняя станция красная, нижняя синяя."></canvas><button id="lever" aria-label="Перевести стрелку на верхний путь"><i></i></button>
-<div id="notice" role="status" hidden></div>
-<div class="veil" id="overlay"><article><small id="tag">Игра на логику</small><h1 id="title">Железнодорожный диспетчер</h1><p id="copy">Переводи стрелку и отправляй поезд к станции его цвета.</p><button id="action" class="green">Играть</button></article></div></section>
-<footer><button id="reset">Сбросить</button><button id="go" class="green">Поехали!</button><button id="hint">Подсказка</button></footer>
-</main><script src="game.js"></script></html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Железнодорожный диспетчер</title><link rel="stylesheet" href="style.css"></head>
+<body><main><header><b id="progress"></b><strong id="name"></strong><span id="task"></span><button id="sound" aria-pressed="true">Звук вкл.</button></header>
+<section class="map" aria-label="Железнодорожная карта"><canvas width="1600" height="900"></canvas><div id="switches"></div><div id="departures"></div><div id="notice" hidden role="status"></div>
+<div class="veil" id="overlay"><article><small id="tag">Игра на логику</small><h1 id="title">Железнодорожный диспетчер</h1><p id="copy">Переводи стрелки и отправляй поезда к станциям их цвета.</p><button id="action" class="green">Играть</button></article></div></section>
+<footer><button id="reset">Сбросить</button><button id="go" class="green">Поехали!</button></footer></main><script src="levels.js"></script><script src="game.js"></script></body></html>
