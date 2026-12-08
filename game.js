@@ -62,7 +62,7 @@ function sync(){
 }
 function setup(index,menu=false){
   round=index;level=levels[index];phase=menu?'menu':'ready';automatic=false;delayed=null;finishTime=0;edges={};switches={};smoke=[];view={z:1,x:0,y:0};silence();notice('');
-  $('overlay').hidden=!menu;$('overlay').classList.remove('final');$('switches').replaceChildren();$('departures').replaceChildren();
+  $('overlay').classList.toggle('cover',menu);$('overlay').hidden=!menu;$('overlay').classList.remove('final');$('switches').replaceChildren();$('departures').replaceChildren();
   $('name').textContent=level.name;$('progress').textContent=(index+1)+' / 5';$('task').textContent=level.task;
   canvas.setAttribute('aria-label',level.name+'. '+level.task);
   for(const [id,[x,y,...exits]] of Object.entries(level.nodes)){
